@@ -1326,9 +1326,40 @@ with tabs[1]:
                 "Volumes/rates describe the uploaded reporting period and do not prove causal injection response."
             )
 
+# Every ranking exposes both VoW definitions and all meaningful numeric parameters.
+# Units are retained; normalized VoW is a separate selectable metric, never a replacement.
+RANK_METRICS = {
+    "VoW Normalized": "VoW Normalized (0–1)",
+    "VoW Technical": "VoW Raw (stb/stb)",
+    "Supported Display": f"Oil Supported ({period_label})",
+    "Oil Display": f"Produced Oil ({period_label})",
+    "Water Display": f"Produced Water ({period_label})",
+    "Injection Display": f"Injected Water ({period_label})",
+    "Supported mbd": "Oil Supported (mbd)",
+    "Injection mbd": "Water Injection (mbd)",
+    "Watercut": "Watercut (fraction)",
+    "VRR": "Mean reported VRR",
+    "Res Pressure": "Reservoir Pressure (psi)",
+    "Psat": "Saturation Pressure (psi)",
+    "Delta P": "Pressure Margin (psi)",
+    "FBHP Trend": "FBHP Trend (psi/day)",
+    "Agreed Target": "Agreed Target (stb/period)",
+    "RMT Target": "RMT Target (stb/period)",
+    "Production vs Agreed": "Oil vs Agreed Target (stb/period)",
+    "Production vs RMT": "Oil vs RMT Target (stb/period)",
+    "BP VoW (raw)": "BP Analytical VoW (stb/stb)",
+    "Existing VoW (raw)": "Existing VoW (stb/stb)",
+}
+def ranking_options(frame):
+    return [k for k in RANK_METRICS if k in frame.columns and pd.api.types.is_numeric_dtype(frame[k])]
+
+def ranking_table(frame, leading):
+    columns = list(dict.fromkeys([*leading, *ranking_options(frame)]))
+    return frame.loc[:, columns].copy()
+
 with tabs[2]:
     st.subheader("Pattern-by-Pattern ranking")
-    rank_measure = st.selectbox("Rank Patterns by", [x_field, "Supported Display", "Injection Display", "Oil Display", "Watercut"], key="rank_measure")
+    rank_measure = st.selectbox("Rank Patterns by", ranking_options(pat), index=ranking_options(pat).index(x_field), format_func=lambda k: RANK_METRICS[k], key="rank_measure")
     rank_max = max(1, min(len(pat), 200))
     num_to_show = st.slider("Number of Patterns in chart", 1 if rank_max < 5 else 5, rank_max, min(len(pat), 30), key="rank_n")
     minimum_inj = st.number_input("Minimum injected volume (stb / original full period)", min_value=0.0, value=0.0, step=5_000.0, key="rank_min_inj")
@@ -1345,15 +1376,14 @@ with tabs[2]:
         labels = {x_field: x_caption,
                   "Supported Display": f"Oil Supported ({period_label})", "Injection Display": f"Injection ({period_label})",
                   "Oil Display": f"Oil ({period_label})", "Watercut": "Produced-water fraction"}
-        apply_style(chart, cfg, f"Top Patterns ranked by {rank_measure}", labels[rank_measure], "Pattern", show_legend=False, height=bar_height)
+        apply_style(chart, cfg, f"Top Patterns ranked by {rank_measure}", RANK_METRICS[rank_measure], "Pattern", show_legend=False, height=bar_height)
         chart.update_layout(margin=dict(l=155, r=70, t=100, b=95))
-        if use_normalized_vow and rank_measure == x_field:
+        if rank_measure == "VoW Normalized":
             chart.update_xaxes(range=[0, 1])
         plot(chart, "pattern_ranking_bar")
     else:
         st.info("No Patterns satisfy the chosen injected-volume threshold.")
-    table = ranking[["Rank", "Pattern", "CPS", "Reservoir", "Manifold", "VoW Normalized", "VoW Technical",
-                     "Supported Display", "Oil Display", "Water Display", "Injection Display", "Watercut", "VRR", "Res Pressure", "FBHP Trend"]].copy()
+    table = ranking_table(ranking, ["Rank", "Pattern", "CPS", "Reservoir", "Manifold"])
     table = table.rename(columns={"Supported Display": f"Supported ({period_label})", "Oil Display": f"Oil ({period_label})",
                                   "Water Display": f"Produced Water ({period_label})", "Injection Display": f"Injected Water ({period_label})",
                                   "Watercut": "Watercut (fraction)", "Res Pressure": "Reservoir Pressure (psi)"})
@@ -1362,7 +1392,7 @@ with tabs[2]:
 
 with tabs[3]:
     st.subheader("CPS ranking & allocation")
-    cps_rank_measure = st.selectbox("CPS score", [x_field, "Supported Display", "Injection Display"], key="cps_rank_metric")
+    cps_rank_measure = st.selectbox("CPS score", ranking_options(valid_cps), index=ranking_options(valid_cps).index(x_field), format_func=lambda k: RANK_METRICS[k], key="cps_rank_metric")
     rank_cps = valid_cps.sort_values(cps_rank_measure, ascending=False).reset_index(drop=True)
     if not rank_cps.empty:
         rank_cps.insert(0, "Rank", np.arange(1, len(rank_cps) + 1))
@@ -1370,19 +1400,18 @@ with tabs[3]:
         cps_fig = go.Figure(go.Bar(x=order[cps_rank_measure], y=order["CPS"], orientation="h",
                                    marker_color=[cps_colors.get(i, "#789") for i in order["CPS"]],
                                    text=order[cps_rank_measure].map(lambda v: f"{v:,.3f}" if pd.notna(v) else ""), textposition="outside"))
-        apply_style(cps_fig, cfg, "CPS ranking — weighted by injected water", cps_rank_measure, "CPS", show_legend=False, height=460)
-        if use_normalized_vow and cps_rank_measure == x_field:
+        apply_style(cps_fig, cfg, "CPS ranking — selected metric", RANK_METRICS[cps_rank_measure], "CPS", show_legend=False, height=460)
+        if cps_rank_measure == "VoW Normalized":
             cps_fig.update_xaxes(range=[0, 1])
         plot(cps_fig, "cps_ranking")
-        cpstable = rank_cps[["Rank", "CPS", "Patterns", "VoW Normalized", "VoW Technical", "Supported Display",
-                             "Oil Display", "Water Display", "Injection Display", "Watercut", "VRR"]].copy()
+        cpstable = ranking_table(rank_cps, ["Rank", "CPS", "Patterns"])
         cpstable = cpstable.rename(columns={"Supported Display": f"Supported ({period_label})", "Oil Display": f"Oil ({period_label})",
                                              "Water Display": f"Water ({period_label})", "Injection Display": f"Injection ({period_label})",
                                              "VRR": "Mean reported VRR (not aggregated VRR)"})
         st.dataframe(cpstable.loc[:, ~cpstable.columns.duplicated()], use_container_width=True, hide_index=True)
     else:
         st.info("No CPS with positive injection and defined support.")
-    st.caption("CPS raw VoW = total supported oil / total injected water. Ranking follows the selected raw or normalized VoW scale. Do not use a simple average of Pattern efficiencies.")
+    st.caption("Both raw and normalized VoW remain available alongside all other metrics. CPS VoW uses summed supported oil divided by summed injection, not an average of Pattern ratios.")
 
 with tabs[4]:
     st.subheader("Manifold-by-Manifold ranking")
@@ -1390,18 +1419,18 @@ with tabs[4]:
         st.info("No Manifold data are assigned. Use the Manifold mapping control above to import an approved Pattern → Manifold table or fill it manually.")
     else:
         st.caption(f"Mapped Pattern rows: {len(mapped_work):,} of {len(work):,}. **Unmapped rows are excluded only from Manifold analysis**, not CPS / Pattern calculations.")
-        rankman = valid_manifold.sort_values(x_field, ascending=False).reset_index(drop=True)
+        manifold_metric = st.selectbox("Rank Manifolds by", ranking_options(valid_manifold), index=ranking_options(valid_manifold).index(x_field), format_func=lambda k: RANK_METRICS[k], key="manifold_rank_metric")
+        rankman = valid_manifold.sort_values(manifold_metric, ascending=False).reset_index(drop=True)
         if not rankman.empty:
-            plotman = rankman.sort_values(x_field)
-            figman = go.Figure(go.Bar(x=plotman[x_field], y=plotman["Manifold"],
+            plotman = rankman.sort_values(manifold_metric)
+            figman = go.Figure(go.Bar(x=plotman[manifold_metric], y=plotman["Manifold"],
                                      orientation="h", marker_color=[cps_colors.get(c, "#789") for c in plotman["CPS"]],
-                                     text=plotman[x_field].map(lambda v: f"{v:.3f}"), textposition="outside"))
-            apply_style(figman, cfg, "Manifold ranking — weighted by injected water", x_caption,
+                                     text=plotman[manifold_metric].map(lambda v: f"{v:.3f}"), textposition="outside"))
+            apply_style(figman, cfg, "Manifold ranking — selected metric", RANK_METRICS[manifold_metric],
                         "Manifold", show_legend=False, height=max(480, min(1600, len(plotman)*33 + 180)))
-            figman.update_xaxes(range=[0,1] if use_normalized_vow else None)
+            figman.update_xaxes(range=[0,1] if manifold_metric == "VoW Normalized" else None)
             plot(figman, "manifold_ranking")
-            st.dataframe(rankman[["CPS", "Manifold", "Patterns", "VoW Normalized", "VoW Technical", "Supported mbd", "Injection mbd",
-                                    "Supported Display", "Injection Display", "Watercut"]],
+            st.dataframe(ranking_table(rankman, ["CPS", "Manifold", "Patterns"]),
                          use_container_width=True, hide_index=True)
         else:
             st.warning("Manifold assignments were found, but no mapped Manifolds have valid positive injection and supported-oil volumes.")
