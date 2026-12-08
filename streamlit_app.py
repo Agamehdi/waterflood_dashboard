@@ -1001,7 +1001,7 @@ with tabs[1]:
         bubble_mode = st.selectbox(
             "Bubble size", ["Fixed", x_caption, "Injected Water", "Oil Supported"],
             key="cross_bubble",
-            help="Select VoW to size bubbles by the 0–1 score, or retain volume-based / fixed sizes.",
+            help="Select VoW to size bubbles by the selected raw or normalized ratio, or use volumes / fixed sizes.",
         )
     show_dot_labels = st.checkbox(
         "Show labels on scatter dots", value=False, key="cross_show_dot_labels",
@@ -1320,8 +1320,8 @@ with tabs[1]:
             st.caption(
                 f"**X-axis:** {x_axis_caption}; **Left Y-axis:** {y_caption}. "
                 f"VoW display for **{display_level}**: {vow_display}. "
-                "(maximum across the plotted groups). Bubble size and continuous colour can independently "
-                "represent normalised VoW; true raw VoW is available in the hover and CSV. "
+                "Bubble size and continuous colour can independently "
+                "represent the selected VoW scale; both raw and normalized values remain available in hover and CSV. "
                 "Changing Aggregation or using detailed Reservoir/Manifold groups recalculates the VoW reference. "
                 "Volumes/rates describe the uploaded reporting period and do not prove causal injection response."
             )
@@ -1352,12 +1352,12 @@ with tabs[2]:
         plot(chart, "pattern_ranking_bar")
     else:
         st.info("No Patterns satisfy the chosen injected-volume threshold.")
-    table = ranking[["Rank", "Pattern", "CPS", "Reservoir", "Manifold", x_field, "VoW Technical",
+    table = ranking[["Rank", "Pattern", "CPS", "Reservoir", "Manifold", "VoW Normalized", "VoW Technical",
                      "Supported Display", "Oil Display", "Water Display", "Injection Display", "Watercut", "VRR", "Res Pressure", "FBHP Trend"]].copy()
     table = table.rename(columns={"Supported Display": f"Supported ({period_label})", "Oil Display": f"Oil ({period_label})",
                                   "Water Display": f"Produced Water ({period_label})", "Injection Display": f"Injected Water ({period_label})",
                                   "Watercut": "Watercut (fraction)", "Res Pressure": "Reservoir Pressure (psi)"})
-    st.dataframe(table, use_container_width=True, hide_index=True, height=445)
+    st.dataframe(table.loc[:, ~table.columns.duplicated()], use_container_width=True, hide_index=True, height=445)
     st.caption("Ranking includes only Patterns with positive injection and a defined supported-oil value. Zero-injection patterns are retained in the QC and raw data exports.")
 
 with tabs[3]:
@@ -1374,15 +1374,15 @@ with tabs[3]:
         if use_normalized_vow and cps_rank_measure == x_field:
             cps_fig.update_xaxes(range=[0, 1])
         plot(cps_fig, "cps_ranking")
-        cpstable = rank_cps[["Rank", "CPS", "Patterns", x_field, "VoW Technical", "Supported Display",
+        cpstable = rank_cps[["Rank", "CPS", "Patterns", "VoW Normalized", "VoW Technical", "Supported Display",
                              "Oil Display", "Water Display", "Injection Display", "Watercut", "VRR"]].copy()
         cpstable = cpstable.rename(columns={"Supported Display": f"Supported ({period_label})", "Oil Display": f"Oil ({period_label})",
                                              "Water Display": f"Water ({period_label})", "Injection Display": f"Injection ({period_label})",
                                              "VRR": "Mean reported VRR (not aggregated VRR)"})
-        st.dataframe(cpstable, use_container_width=True, hide_index=True)
+        st.dataframe(cpstable.loc[:, ~cpstable.columns.duplicated()], use_container_width=True, hide_index=True)
     else:
         st.info("No CPS with positive injection and defined support.")
-    st.caption("CPS raw VoW = total supported oil / total injected water. Ranking displays its 0–1 normalised score. Do not use a simple average of Pattern efficiencies.")
+    st.caption("CPS raw VoW = total supported oil / total injected water. Ranking follows the selected raw or normalized VoW scale. Do not use a simple average of Pattern efficiencies.")
 
 with tabs[4]:
     st.subheader("Manifold-by-Manifold ranking")
@@ -1400,7 +1400,7 @@ with tabs[4]:
                         "Manifold", show_legend=False, height=max(480, min(1600, len(plotman)*33 + 180)))
             figman.update_xaxes(range=[0,1] if use_normalized_vow else None)
             plot(figman, "manifold_ranking")
-            st.dataframe(rankman[["CPS", "Manifold", "Patterns", x_field, "VoW Technical", "Supported mbd", "Injection mbd",
+            st.dataframe(rankman[["CPS", "Manifold", "Patterns", "VoW Normalized", "VoW Technical", "Supported mbd", "Injection mbd",
                                     "Supported Display", "Injection Display", "Watercut"]],
                          use_container_width=True, hide_index=True)
         else:
