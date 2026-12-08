@@ -773,9 +773,12 @@ with st.sidebar:
         st.caption("Default: ideal displacement; constant reservoir pressure; Bwi=Bwp=1.0. "
                    "Produced gas term off unless explicitly enabled. BP prediction is not a measurement "
                    "of incremental production. Actual reported injection is used to calculate equivalent Oil Supported.")
-    # Display a relative 0–1 VoW score, preserving raw VoW in source data and tooltips.
-    x_field = "VoW Normalized"
-    x_caption = "Value of Water (normalised 0–1)"
+      # Select the VoW representation globally; raw values are never rescaled.
+    vow_display = st.selectbox("VoW display / ranking scale", ["Raw (stb/stb)", "Normalized (0–1)"], index=0,
+                                 help="Applies to VoW axes, rankings, bubble sizes and colour scales. Other parameters retain their original units.")
+    use_normalized_vow = vow_display == "Normalized (0–1)"
+    x_field = "VoW Normalized" if use_normalized_vow else "VoW Technical"
+    x_caption = "Value of Water (normalised 0–1)" if use_normalized_vow else "Value of Water (raw stb/stb)"
     st.divider()
     st.header("Appearance")
     font = st.selectbox("Font", ["Arial", "Aptos", "Calibri", "Inter", "Open Sans", "Verdana"], index=0)
@@ -984,19 +987,19 @@ with tabs[1]:
     with b:
         x_metric = st.selectbox(
             "Cross-plot X-axis",
-            ["Injected Water (period volume)", "Actual Injection Rate (mbd)", "VoW (normalised 0–1)"],
+            ["Injected Water (period volume)", "Actual Injection Rate (mbd)", x_caption],
             index=0, key="cross_x_metric",
             help="Injection volume is the original uploaded period total in Mstb; rate divides by the reporting days. Original VoW X-axis remains available.",
         )
     with c:
         color_by = st.selectbox(
-            "Color by", ["VoW (normalised 0–1)", "CPS", "Reservoir", "Pattern", "Manifold"],
+            "Color by", [x_caption, "CPS", "Reservoir", "Pattern", "Manifold"],
             key="cross_color_by",
             help="Continuous colour scale for VoW or discrete colours for CPS, Reservoir, Pattern, and Manifold.",
         )
     with d:
         bubble_mode = st.selectbox(
-            "Bubble size", ["Fixed", "VoW (normalised 0–1)", "Injected Water", "Oil Supported"],
+            "Bubble size", ["Fixed", x_caption, "Injected Water", "Oil Supported"],
             key="cross_bubble",
             help="Select VoW to size bubbles by the 0–1 score, or retain volume-based / fixed sizes.",
         )
@@ -1033,7 +1036,7 @@ with tabs[1]:
     with opts_b:
         trendline = st.checkbox("Show linear trend line", False)
     with opts_c:
-        if color_by == "VoW (normalised 0–1)":
+        if color_by == x_caption:
             show_category_legend = st.checkbox("Show VoW colour scale", value=True, key="cross_show_vow_colourbar")
         else:
             show_category_legend = st.checkbox("Show category legend", value=color_by != "Pattern", key=f"cross_show_legend_{color_by}")
@@ -1060,7 +1063,7 @@ with tabs[1]:
     palette_name = "Plotly"
     continuous_palette = "Viridis"
     custom_color = {}
-    if color_by == "VoW (normalised 0–1)":
+    if color_by == x_caption:
         continuous_palette = st.selectbox(
             "VoW colour gradient", ["Viridis", "Turbo", "Cividis", "Plasma", "YlGnBu", "RdYlGn"],
             key="cross_vow_gradient",
@@ -1148,7 +1151,7 @@ with tabs[1]:
         scatter_df["Bubble"] = (scatter_df["Injection Display"] if bubble_mode == "Injected Water"
                                 else scatter_df["Supported Display"] if bubble_mode == "Oil Supported"
                                 # A small floor ensures near-zero VoW still leaves a visible dot.
-                                else 0.12 + 0.88 * scatter_df["VoW Normalized"] if bubble_mode == "VoW (normalised 0–1)"
+                                else 0.12 + 0.88 * scatter_df[x_field] if bubble_mode == x_caption
                                 else pd.Series(1.0, index=scatter_df.index))
         scatter_df["Bubble"] = scatter_df["Bubble"].clip(lower=0).fillna(0)
         scatter_df["Water cut (%)"] = scatter_df["Watercut"] * 100
@@ -1158,7 +1161,7 @@ with tabs[1]:
         scatter_df["Oil Supported"] = scatter_df["y"]
         scatter_df["Oil Supported (mbd)"] = scatter_df["Supported mbd"]
         scatter_df["Raw VoW (stb/stb)"] = scatter_df["VoW Technical"]
-        scatter_df["Normalised VoW (0–1)"] = scatter_df["VoW Normalized"]
+        scatter_df["Normalised VoW (0–1)"] = scatter_df[x_field]
         # Labels are derived from the points displayed, not unrelated rows.
         # Keep shorter Manifold names on the chart; the full group identifier
         # remains visible in the hover tooltips.
@@ -1180,7 +1183,7 @@ with tabs[1]:
         if scatter_df.empty:
             st.info("No valid numerical points after filtering.")
         else:
-            if color_by == "VoW (normalised 0–1)":
+            if color_by == x_caption:
                 color_map = {}
             elif color_by == "CPS":
                 color_map = cps_colors
@@ -1208,15 +1211,15 @@ with tabs[1]:
             if "Pattern" in scatter_df.columns:
                 hover["Pattern"] = True
 
-            vow_colour = color_by == "VoW (normalised 0–1)"
+            vow_colour = color_by == x_caption
             fig_sc = px.scatter(
                 scatter_df, x="x", y="y",
-                color="VoW Normalized" if vow_colour else color_by,
+                color=x_field if vow_colour else color_by,
                 size="Bubble", size_max=cfg.marker_size,
                 text="Dot label" if show_dot_labels else None,
                 hover_name="Point", color_discrete_map=None if vow_colour else color_map,
                 color_continuous_scale=continuous_palette if vow_colour else None,
-                range_color=[0, 1] if vow_colour else None,
+                range_color=[0, 1] if vow_colour and use_normalized_vow else None,
                 hover_data=hover,
                 category_orders={"CPS": sorted(df["CPS"].unique(), key=cps_sort)},
             )
@@ -1253,7 +1256,7 @@ with tabs[1]:
                 fig_sc.update_coloraxes(
                     showscale=show_category_legend,
                     colorbar=dict(
-                        title=dict(text="VoW (0–1)", side="right"),
+                        title=dict(text=x_caption, side="right"),
                         thickness=15, len=0.75,
                         y=0.48,
                         x=1.15 if secondary_enabled else 1.02,
@@ -1268,7 +1271,7 @@ with tabs[1]:
                 min_y, max_y = float(scatter_df["y"].min()), float(scatter_df["y"].max())
                 pad_x, pad_y = max((max_x - min_x) * 0.08, 0.01), max((max_y - min_y) * 0.08, 0.01)
                 xx1, xx2, yy1, yy2 = st.columns(4)
-                vow_x = x_metric == "VoW (normalised 0–1)"
+                vow_x = use_normalized_vow and x_metric == x_caption
                 with xx1:
                     lo_x = st.number_input(
                         "X minimum", min_value=0.0,
@@ -1291,7 +1294,7 @@ with tabs[1]:
                 else:
                     st.warning("Axis maximum must be greater than minimum.")
             if not manual_scatter_axes:
-                if x_metric == "VoW (normalised 0–1)":
+                if use_normalized_vow and x_metric == x_caption:
                     fig_sc.update_xaxes(range=[0, 1], tick0=0, dtick=0.2)
                 else:
                     fig_sc.update_xaxes(rangemode="tozero")
@@ -1316,7 +1319,7 @@ with tabs[1]:
             # True weighted aggregation: sum(supported) / sum(injected). Not average of ratios.
             st.caption(
                 f"**X-axis:** {x_axis_caption}; **Left Y-axis:** {y_caption}. "
-                f"VoW (0–1) for **{display_level}** = raw VoW ÷ **{scatter_norm_reference:.3f} stb/stb** "
+                f"VoW display for **{display_level}**: {vow_display}. "
                 "(maximum across the plotted groups). Bubble size and continuous colour can independently "
                 "represent normalised VoW; true raw VoW is available in the hover and CSV. "
                 "Changing Aggregation or using detailed Reservoir/Manifold groups recalculates the VoW reference. "
@@ -1325,7 +1328,7 @@ with tabs[1]:
 
 with tabs[2]:
     st.subheader("Pattern-by-Pattern ranking")
-    rank_measure = st.selectbox("Rank Patterns by", ["VoW Normalized", "Supported Display", "Injection Display", "Oil Display", "Watercut"], key="rank_measure")
+    rank_measure = st.selectbox("Rank Patterns by", [x_field, "Supported Display", "Injection Display", "Oil Display", "Watercut"], key="rank_measure")
     rank_max = max(1, min(len(pat), 200))
     num_to_show = st.slider("Number of Patterns in chart", 1 if rank_max < 5 else 5, rank_max, min(len(pat), 30), key="rank_n")
     minimum_inj = st.number_input("Minimum injected volume (stb / original full period)", min_value=0.0, value=0.0, step=5_000.0, key="rank_min_inj")
@@ -1339,17 +1342,17 @@ with tabs[2]:
                                  customdata=ranked_n[["CPS", "Oil Display", "Injection Display"]].fillna(0).to_numpy(),
                                  hovertemplate="%{y}<br>Score: %{x:,.3f}<br>CPS: %{customdata[0]}<br>Oil: %{customdata[1]:,.1f}<br>Injection: %{customdata[2]:,.1f}<extra></extra>"))
         bar_height = max(470, min(1900, int(num_to_show * 28 + 180)))
-        labels = {"VoW Normalized": "Value of Water (normalised 0–1)",
+        labels = {x_field: x_caption,
                   "Supported Display": f"Oil Supported ({period_label})", "Injection Display": f"Injection ({period_label})",
                   "Oil Display": f"Oil ({period_label})", "Watercut": "Produced-water fraction"}
         apply_style(chart, cfg, f"Top Patterns ranked by {rank_measure}", labels[rank_measure], "Pattern", show_legend=False, height=bar_height)
         chart.update_layout(margin=dict(l=155, r=70, t=100, b=95))
-        if rank_measure == "VoW Normalized":
+        if use_normalized_vow and rank_measure == x_field:
             chart.update_xaxes(range=[0, 1])
         plot(chart, "pattern_ranking_bar")
     else:
         st.info("No Patterns satisfy the chosen injected-volume threshold.")
-    table = ranking[["Rank", "Pattern", "CPS", "Reservoir", "Manifold", "VoW Normalized", "VoW Technical",
+    table = ranking[["Rank", "Pattern", "CPS", "Reservoir", "Manifold", x_field, "VoW Technical",
                      "Supported Display", "Oil Display", "Water Display", "Injection Display", "Watercut", "VRR", "Res Pressure", "FBHP Trend"]].copy()
     table = table.rename(columns={"Supported Display": f"Supported ({period_label})", "Oil Display": f"Oil ({period_label})",
                                   "Water Display": f"Produced Water ({period_label})", "Injection Display": f"Injected Water ({period_label})",
@@ -1359,7 +1362,7 @@ with tabs[2]:
 
 with tabs[3]:
     st.subheader("CPS ranking & allocation")
-    cps_rank_measure = st.selectbox("CPS score", ["VoW Normalized", "Supported Display", "Injection Display"], key="cps_rank_metric")
+    cps_rank_measure = st.selectbox("CPS score", [x_field, "Supported Display", "Injection Display"], key="cps_rank_metric")
     rank_cps = valid_cps.sort_values(cps_rank_measure, ascending=False).reset_index(drop=True)
     if not rank_cps.empty:
         rank_cps.insert(0, "Rank", np.arange(1, len(rank_cps) + 1))
@@ -1368,10 +1371,10 @@ with tabs[3]:
                                    marker_color=[cps_colors.get(i, "#789") for i in order["CPS"]],
                                    text=order[cps_rank_measure].map(lambda v: f"{v:,.3f}" if pd.notna(v) else ""), textposition="outside"))
         apply_style(cps_fig, cfg, "CPS ranking — weighted by injected water", cps_rank_measure, "CPS", show_legend=False, height=460)
-        if cps_rank_measure == "VoW Normalized":
+        if use_normalized_vow and cps_rank_measure == x_field:
             cps_fig.update_xaxes(range=[0, 1])
         plot(cps_fig, "cps_ranking")
-        cpstable = rank_cps[["Rank", "CPS", "Patterns", "VoW Normalized", "VoW Technical", "Supported Display",
+        cpstable = rank_cps[["Rank", "CPS", "Patterns", x_field, "VoW Technical", "Supported Display",
                              "Oil Display", "Water Display", "Injection Display", "Watercut", "VRR"]].copy()
         cpstable = cpstable.rename(columns={"Supported Display": f"Supported ({period_label})", "Oil Display": f"Oil ({period_label})",
                                              "Water Display": f"Water ({period_label})", "Injection Display": f"Injection ({period_label})",
@@ -1387,17 +1390,17 @@ with tabs[4]:
         st.info("No Manifold data are assigned. Use the Manifold mapping control above to import an approved Pattern → Manifold table or fill it manually.")
     else:
         st.caption(f"Mapped Pattern rows: {len(mapped_work):,} of {len(work):,}. **Unmapped rows are excluded only from Manifold analysis**, not CPS / Pattern calculations.")
-        rankman = valid_manifold.sort_values("VoW Normalized", ascending=False).reset_index(drop=True)
+        rankman = valid_manifold.sort_values(x_field, ascending=False).reset_index(drop=True)
         if not rankman.empty:
-            plotman = rankman.sort_values("VoW Normalized")
-            figman = go.Figure(go.Bar(x=plotman["VoW Normalized"], y=plotman["Manifold"],
+            plotman = rankman.sort_values(x_field)
+            figman = go.Figure(go.Bar(x=plotman[x_field], y=plotman["Manifold"],
                                      orientation="h", marker_color=[cps_colors.get(c, "#789") for c in plotman["CPS"]],
-                                     text=plotman["VoW Normalized"].map(lambda v: f"{v:.3f}"), textposition="outside"))
-            apply_style(figman, cfg, "Manifold ranking — weighted by injected water", "Value of Water (normalised 0–1)",
+                                     text=plotman[x_field].map(lambda v: f"{v:.3f}"), textposition="outside"))
+            apply_style(figman, cfg, "Manifold ranking — weighted by injected water", x_caption,
                         "Manifold", show_legend=False, height=max(480, min(1600, len(plotman)*33 + 180)))
-            figman.update_xaxes(range=[0,1])
+            figman.update_xaxes(range=[0,1] if use_normalized_vow else None)
             plot(figman, "manifold_ranking")
-            st.dataframe(rankman[["CPS", "Manifold", "Patterns", "VoW Normalized", "VoW Technical", "Supported mbd", "Injection mbd",
+            st.dataframe(rankman[["CPS", "Manifold", "Patterns", x_field, "VoW Technical", "Supported mbd", "Injection mbd",
                                     "Supported Display", "Injection Display", "Watercut"]],
                          use_container_width=True, hide_index=True)
         else:
@@ -1413,11 +1416,11 @@ with tabs[5]:
         apply_style(diag1, cfg, "Reported VRR vs Produced Watercut", "Reported Pattern VRR", "Produced watercut (fraction)", height=490)
         plot(diag1, "diag_vrr_watercut")
     with obs2:
-        diag2 = px.scatter(valid_pat, x="VoW Normalized", y="Watercut", color="CPS", color_discrete_map=cps_colors,
+        diag2 = px.scatter(valid_pat, x=x_field, y="Watercut", color="CPS", color_discrete_map=cps_colors,
                            hover_name="Pattern", size="Injection Display", size_max=cfg.marker_size)
         diag2.update_traces(marker=dict(opacity=cfg.opacity, line=dict(width=cfg.line_width / 2, color=cfg.paper)))
-        apply_style(diag2, cfg, "Watercut vs Value of Water", "VoW (normalised 0–1)", "Produced watercut (fraction)", height=490)
-        diag2.update_xaxes(range=[0,1])
+        apply_style(diag2, cfg, "Watercut vs Value of Water", x_caption, "Produced watercut (fraction)", height=490)
+        diag2.update_xaxes(range=[0,1] if use_normalized_vow else None)
         plot(diag2, "diag_vow_watercut")
     obs3, obs4 = st.columns(2)
     with obs3:
@@ -1431,17 +1434,17 @@ with tabs[5]:
             st.info("Reservoir pressure / FBHP trend data missing for selected Patterns.")
     with obs4:
         if not valid_pat.empty:
-            hist = px.histogram(valid_pat, x="VoW Normalized", color="CPS", color_discrete_map=cps_colors,
+            hist = px.histogram(valid_pat, x=x_field, color="CPS", color_discrete_map=cps_colors,
                                 nbins=min(40, max(8, len(valid_pat) // 4)), barmode="overlay", opacity=cfg.opacity)
-            apply_style(hist, cfg, "Distribution of Pattern Value of Water", "VoW (normalised 0–1)", "Pattern count", height=490)
-            hist.update_xaxes(range=[0,1])
+            apply_style(hist, cfg, "Distribution of Pattern Value of Water", x_caption, "Pattern count", height=490)
+            hist.update_xaxes(range=[0,1] if use_normalized_vow else None)
             plot(hist, "diag_vow_histogram")
         else:
             st.info("No valid Patterns for VoW distribution.")
     st.divider()
     st.markdown("**Custom cross-plot lab**")
     available = {
-        "Value of Water (normalised)": ("VoW Normalized", "0–1"),
+        "Value of Water (selected scale)": (x_field, ("0–1" if use_normalized_vow else "stb/stb")),
         "Produced Oil": ("Oil Display", period_label),
         "Oil Supported": ("Supported Display", period_label),
         "Produced Water": ("Water Display", period_label),
@@ -1471,9 +1474,9 @@ with tabs[5]:
         lab_fig.update_traces(marker=dict(size=cfg.marker_size, opacity=cfg.opacity,
                                           line=dict(width=cfg.line_width / 2, color=cfg.paper)))
         apply_style(lab_fig, cfg, f"{y_custom} vs {x_custom} — {custom_level}", f"{x_custom} ({xu})", f"{y_custom} ({yu})")
-        if xv == "VoW Normalized":
+        if use_normalized_vow and xv == x_field:
             lab_fig.update_xaxes(range=[0,1])
-        if yv == "VoW Normalized":
+        if use_normalized_vow and yv == x_field:
             lab_fig.update_yaxes(range=[0,1])
         plot(lab_fig, "custom_scatter_lab")
     else:
