@@ -1869,8 +1869,8 @@ with tabs[8]:
                     if mode == 'Bubble':
                         vmin,vmax = np.nanmin(vals),np.nanmax(vals)
                         size = 8 + (bubble_max-8)*np.sqrt(np.clip((vals-vmin)/(vmax-vmin) if vmax>vmin else np.ones(len(vals))*.5,0,1))
-                    figmap.add_trace(go.Scattermapbox(lat=valid['Lat'],lon=valid['Lon'],mode='markers+text' if show_labels else 'markers',
-                        text=valid['Pattern'] if show_labels else None,textposition='top right',textfont=dict(size=label_size,color='#182536'),
+                    figmap.add_trace(go.Scattermapbox(lat=valid['Lat'].to_numpy(),lon=valid['Lon'].to_numpy(),mode='markers+text' if show_labels else 'markers',
+                        text=valid['Pattern'].astype(str).to_numpy() if show_labels else None,textposition='top right',textfont=dict(size=label_size,color='#182536'),
                         customdata=valid[['Pattern','Reservoir','CPS','Manifold',field]].astype(str).to_numpy(),
                         hovertemplate='<b>%{customdata[0]}</b><br>Reservoir: %{customdata[1]}<br>CPS: %{customdata[2]}<br>Manifold: %{customdata[3]}<br>'+field+': %{customdata[4]}<extra></extra>',
                         marker=dict(size=size,color=vals,colorscale=palette,cmin=color_range[0],cmax=color_range[1],showscale=True,
@@ -1884,7 +1884,7 @@ with tabs[8]:
                     if show_cps and not cps_coords.empty:
                         cp = cps_coords.loc[cps_coords['CPS'].isin(selected_cps)].rename(columns={'X':'Map X','Y':'Map Y'}).copy()
                         cp = spatial_to_latlon(cp,epsg)
-                        figmap.add_trace(go.Scattermapbox(lat=cp['Lat'],lon=cp['Lon'],mode='markers+text',text=cp['CPS'],textposition='top right',
+                        figmap.add_trace(go.Scattermapbox(lat=cp['Lat'].to_numpy(),lon=cp['Lon'].to_numpy(),mode='markers+text',text=cp['CPS'].astype(str).to_numpy(),textposition='top right',
                              textfont=dict(size=13,color='#1454c4'),marker=dict(size=17,symbol='star',color='#1464E9',opacity=1),
                              hovertemplate='<b>%{text}</b><extra>CPS</extra>',name='CPS (blue star)'))
                     figmap.update_layout(mapbox=dict(style=style_map[style],center=dict(lat=float(valid['Lat'].mean()),lon=float(valid['Lon'].mean())),zoom=9),
@@ -1901,6 +1901,9 @@ with tabs[8]:
                 st.dataframe(points.loc[points['Map X'].isna(),['Pattern','Reservoir','CPS','Well Key']],use_container_width=True,hide_index=True)
         except Exception as exc:
             st.error(f'Map setup error: {exc}')
+            import traceback
+            with st.expander('Technical error details'):
+                st.code(traceback.format_exc())
             st.caption('Check sheet headers, coordinate reference system and optional packages (pyproj, scipy, contourpy).')
 
 # -----------------------------------------------------------------------------
