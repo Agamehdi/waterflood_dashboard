@@ -1799,6 +1799,28 @@ with tabs[8]:
             if epsg == 32638:
                 st.caption('CRS note: the register describes its coordinates as “Local Rectangular” (units unspecified). EPSG:32638 is an assumed interpretation, not verified survey metadata. Check alignment before operational use.')
             points = spatial_attach(work,well_coords)
+            # Pattern IDs such as CPS-1-CN are aggregate areas, not individual wells.
+            # Do not infer a well coordinate from these identifiers.
+            def map_area(pattern):
+                p = str(pattern).strip().upper()
+                suffix = re.search(r'-(CN|CS|N|S)$', p)
+                if suffix:
+                    return {'CN':'Central North','CS':'Central South','N':'North','S':'South'}[suffix.group(1)]
+                return 'Unspecified'
+            points['Area'] = points['Pattern'].map(map_area)
+            points['Injection Connection'] = np.where(
+                points['Reservoir'].astype(str).str.casefold().eq('main pay') & points['Area'].isin(['North','Central North']),
+                'PWRI1', points['CPS'].astype(str))
+            st.caption('Pattern mapping: CPS-1-CN is an area-level CPS1 pattern, not a well. Main Pay North/Central North injection connection is assigned to PWRI1 as specified.')
+            rcol, acol = st.columns(2)
+            with rcol:
+                map_res = st.multiselect('Map reservoir',sorted(points['Reservoir'].dropna().astype(str).unique()),
+                    default=sorted(points['Reservoir'].dropna().astype(str).unique()),key='map_reservoir_filter')
+            with acol:
+                map_areas = st.multiselect('Map area',sorted(points['Area'].unique()),
+                    default=sorted(points['Area'].unique()),key='map_area_filter')
+            points = points.loc[points['Reservoir'].astype(str).isin(map_res) & points['Area'].isin(map_areas)].copy()
+
             # Preserve the original raw source columns, with distinct names to avoid collisions.
             source_extra = raw.copy()
             if 'Source Row' in points.columns:
@@ -1820,7 +1842,7 @@ with tabs[8]:
             points['Supported Oil (stb)'] = points['Supported']
             points['VoW (stb/stb)'] = safe_ratio(points['Supported'],points['Injection'])
             nmissing = int(points['Map X'].isna().sum())
-            st.caption(f'Coordinate matching: {len(points)-nmissing:,} of {len(points):,} selected Pattern rows matched; {nmissing:,} unmatched. Ambiguous well identifiers are not guessed.')
+            st.caption(f'Coordinate matching: {len(points)-nmissing:,} of {len(points):,} selected Pattern rows matched; {nmissing:,} unmatched. Area-level patterns need actual area coordinates and are not placed at fabricated well positions.')
             numeric_fields = [c for c in points.columns if pd.api.types.is_numeric_dtype(points[c]) and c not in
                 ('X','Y','Map X','Map Y','Source Row','Manifold CPS mismatch') and not c.startswith('Source:')]
             numeric_fields += [c for c in points.columns if c.startswith('Source:') and pd.to_numeric(points[c],errors='coerce').notna().any()]
@@ -1904,7 +1926,7 @@ with tabs[8]:
                     with st.expander('Mapped values and coordinate QC',expanded=False):
                         st.dataframe(valid,use_container_width=True,hide_index=True,height=330)
             with st.expander('Unmatched patterns / coordinates',expanded=False):
-                st.dataframe(points.loc[points['Map X'].isna(),['Pattern','Reservoir','CPS','Well Key']],use_container_width=True,hide_index=True)
+                st.dataframe(points.loc[points['Map X'].isna(),['Pattern','Reservoir','Area','CPS','Injection Connection','Well Key']],use_container_width=True,hide_index=True)
         except Exception as exc:
             st.error(f'Map setup error: {exc}')
             import traceback
