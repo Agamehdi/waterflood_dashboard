@@ -1882,7 +1882,13 @@ with tabs[8]:
                         else:
                             st.caption('Contours are linear interpolations within the convex hull of available wells; no extrapolation outside data coverage.')
                     if show_cps and not cps_coords.empty:
-                        cp = cps_coords.loc[cps_coords['CPS'].isin(selected_cps)].rename(columns={'X':'Map X','Y':'Map Y'}).copy()
+                        # A duplicated CPS header makes cps_coords['CPS'] a DataFrame, not a Series.
+                        cps_names = cps_coords.loc[:, 'CPS']
+                        if isinstance(cps_names, pd.DataFrame):
+                            cps_names = cps_names.iloc[:, 0]
+                        cps_mask = cps_names.astype(str).isin(list(selected_cps)).to_numpy(dtype=bool)
+                        cp = cps_coords.iloc[np.flatnonzero(cps_mask)].copy()
+                        cp = cp.loc[:, ~cp.columns.duplicated()].rename(columns={'X':'Map X','Y':'Map Y'})
                         cp = spatial_to_latlon(cp,epsg)
                         figmap.add_trace(go.Scattermapbox(lat=cp['Lat'].to_numpy(),lon=cp['Lon'].to_numpy(),mode='markers+text',text=cp['CPS'].astype(str).to_numpy(),textposition='top right',
                              textfont=dict(size=13,color='#1454c4'),marker=dict(size=17,symbol='star',color='#1464E9',opacity=1),
