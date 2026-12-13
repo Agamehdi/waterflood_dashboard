@@ -1781,6 +1781,48 @@ with tabs[8]:
                     editable = st.data_editor(well_coords[['Coordinate ID','X','Y']],num_rows='dynamic',hide_index=True,
                                               use_container_width=True,height=380,key='map_coord_editor')
                     well_coords = spatial_prepare_coordinates(editable)
+            st.markdown('#### Shapefile overlay')
+            shape_upload = st.file_uploader('Upload shapefile ZIP (.shp + .shx + .dbf + optional .prj)',
+                type=['zip'],key='map_shape_zip')
+            shape_opacity = st.slider('Shapefile line opacity',0.1,1.0,0.8,0.1,key='map_shape_opacity')
+            shape_color = st.color_picker('Shapefile boundary colour','#1565C0',key='map_shape_color')
+            shape_features = []
+            if shape_upload is not None:
+                try:
+                    import zipfile, shapefile
+                    from pyproj import CRS, Transformer
+                    with zipfile.ZipFile(io.BytesIO(shape_upload.getvalue())) as archive:
+                        files = archive.namelist()
+                        shp_names = [n for n in files if n.lower().endswith('.shp') and not n.startswith('__MACOSX/')]
+                        if not shp_names: raise ValueError('ZIP has no .shp file')
+                        shp_name = st.selectbox('Shapefile layer',shp_names,key='map_shape_layer')
+                        base = shp_name[:-4]
+                        def zip_part(ext):
+                            match = next((n for n in files if n.lower()==(base+ext).lower()),None)
+                            return archive.read(match) if match else None
+                        shp,shx,dbf,prj = (zip_part(e) for e in ('.shp','.shx','.dbf','.prj'))
+                        if not all([shp,shx,dbf]): raise ValueError('Matching .shp, .shx and .dbf are required')
+                        source_crs = CRS.from_wkt(prj.decode('utf-8-sig',errors='replace')) if prj else None
+                        if source_crs is None:
+                            st.warning('No .prj found: specify the shapefile CRS below; do not assume WGS84.')
+                            shp_epsg = st.number_input('Shapefile source EPSG',1000,999999,32638,key='map_shape_epsg')
+                            source_crs = CRS.from_epsg(shp_epsg)
+                        transform = Transformer.from_crs(source_crs,'EPSG:4326',always_xy=True)
+                        reader = shapefile.Reader(shp=io.BytesIO(shp),shx=io.BytesIO(shx),dbf=io.BytesIO(dbf))
+                        for item in reader.iterShapeRecords():
+                            geom = item.shape
+                            if len(geom.points)<2: continue
+                            breaks = list(geom.parts)+[len(geom.points)]
+                            for start,end in zip(breaks[:-1],breaks[1:]):
+                                coords = geom.points[start:end]
+                                if len(coords)<2: continue
+                                xx,yy=zip(*[(float(v[0]),float(v[1])) for v in coords])
+                                lon,lat=transform.transform(xx,yy)
+                                if all(-180<=x<=180 for x in lon) and all(-90<=y<=90 for y in lat):
+                                    shape_features.append((list(lon),list(lat)))
+                        st.caption(f'{len(shape_features):,} shapefile boundary segments loaded.')
+                except Exception as shape_exc:
+                    st.warning(f'Shapefile could not be loaded: {shape_exc}')
             st.markdown('#### Map controls')
             m1,m2,m3,m4 = st.columns(4)
             with m1:
@@ -1855,6 +1897,10 @@ with tabs[8]:
                          help='Always on by default, especially for pressure and Delta P; missing values are also excluded.')
             with f3: palette = st.selectbox('Colour scale',['Turbo','Viridis','RdYlGn','Plasma','Cividis','RdBu'],key='map_palette')
             with f4: label_size = st.slider('Label size',8,18,11,key='map_label_size')
+            is_delta_map = field.lower().startswith('delta p') or field.lower() == 'delta p'
+            if is_delta_map:
+                palette = 'RdYlGn'
+                st.caption('Delta P legend: RED = low pressure margin / low Delta P; YELLOW = intermediate; GREEN = high Delta P. Zero and missing values are excluded when enabled.')
             f5,f6,f7 = st.columns(3)
             with f5: selected_manifolds = st.multiselect('Manifold filter',sorted(points['Manifold'].dropna().unique()),default=sorted(points['Manifold'].dropna().unique()),key='map_manifold_filter')
             with f6: min_value = st.number_input('Minimum mapped value (optional)',value=0.0,key='map_min_val')
@@ -1903,6 +1949,10 @@ with tabs[8]:
                             st.warning('Contour interpolation needs at least 3 non-collinear points with different values. Showing points instead.')
                         else:
                             st.caption('Contours are linear interpolations within the convex hull of available wells; no extrapolation outside data coverage.')
+                    for idx,(boundary_lon,boundary_lat) in enumerate(shape_features):
+                        figmap.add_trace(go.Scattermapbox(lon=boundary_lon,lat=boundary_lat,mode='lines',
+                            line=dict(color=shape_color,width=2),opacity=shape_opacity,
+                            name='Shapefile boundary',showlegend=idx==0,hoverinfo='skip'))
                     if show_cps and not cps_coords.empty:
                         # A duplicated CPS header makes cps_coords['CPS'] a DataFrame, not a Series.
                         cps_names = cps_coords.loc[:, 'CPS']
