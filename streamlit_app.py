@@ -924,7 +924,7 @@ elif method == BP_ANALYTICAL_METHOD:
 # -----------------------------------------------------------------------------
 # Plot construction and tabs.
 # -----------------------------------------------------------------------------
-tabs = st.tabs(["Overview", "VoW Cross-plot", "Pattern Ranking", "CPS Ranking", "Manifold Ranking", "Surveillance", "Data & Guideline", "BP Analytical"])
+tabs = st.tabs(["Overview", "VoW Cross-plot", "Pattern Ranking", "CPS Ranking", "Manifold Ranking", "Surveillance", "Data & Guideline", "BP Analytical", "Map"])
 
 with tabs[0]:
     st.subheader("CPS production & injection overview")
@@ -1646,6 +1646,262 @@ with tabs[7]:
             "assumptions. Mixed-reservoir CPS/Manifold scores are aggregated from the Pattern-level "
             "water-injection-weighted equivalent volumes, not averaged Bo values.")
 
+
+
+# -----------------------------------------------------------------------------
+# Spatial surveillance: new Map tab. All existing tabs remain unchanged.
+# -----------------------------------------------------------------------------
+def spatial_well_key(value):
+    """Normalize R/Ru well names without collapsing R and Ru or sidetracks."""
+    v = str(value).strip().upper().replace(' ', '')
+    return re.sub(r'[^A-Z0-9]', '', v)
+
+def spatial_res_key(value):
+    v = keyify(value)
+    if v in ('mishrif', 'mish'): return 'MISH'
+    if v in ('mainpay', 'mp'): return 'MP'
+    if v in ('uppershale', 'us'): return 'US'
+    if v in ('nahrumr', 'nu'): return 'NU'
+    if v in ('fourthpay', '4thpay', '4p'): return '4P'
+    return v.upper()
+
+def spatial_pattern_well(pattern):
+    """Extract final well identifier from a pattern, not a CPS or injector code."""
+    found = re.findall(r'(?<![A-Za-z0-9])(RU|R)[-_ ]?(\d{1,4}[A-Za-z]{0,2})(?![A-Za-z0-9])', str(pattern), re.I)
+    if len(found) != 1:
+        return ''
+    return spatial_well_key(found[0][0] + found[0][1])
+
+def spatial_read_upload(upload, sheet=None):
+    content = upload.getvalue()
+    ext = upload.name.rsplit('.', 1)[-1].lower()
+    names = sheet_names(content, ext)
+    return read_sheet(content, ext, sheet if sheet in names else names[0])
+
+def spatial_prepare_coordinates(frame):
+    f = frame.copy()
+    idcol = col_lookup(f, ['Coordinate ID', 'UNIQUE_ID', 'Well', 'Well Name', 'Well ID', 'Name'])
+    xcol = col_lookup(f, ['X', 'Easting', 'UTM X'])
+    ycol = col_lookup(f, ['Y', 'Northing', 'UTM Y'])
+    if not all([idcol, xcol, ycol]):
+        raise ValueError('Coordinates require UNIQUE_ID (or Well), X and Y columns.')
+    out = f.rename(columns={idcol:'Coordinate ID', xcol:'X', ycol:'Y'}).copy()
+    out['X'] = to_numeric(out['X']); out['Y'] = to_numeric(out['Y'])
+    out['Coordinate ID'] = out['Coordinate ID'].astype(str).str.strip()
+    out = out.dropna(subset=['X','Y'])
+    out = out.loc[out['Coordinate ID'].ne('')].copy()
+    out['Well Key'] = out['Coordinate ID'].str.replace(r'_[^_]+$', '', regex=True).map(spatial_well_key)
+    out['Reservoir Key'] = out['Coordinate ID'].str.extract(r'_([^_]+)$', expand=False).fillna('').map(spatial_res_key)
+    return out
+
+def spatial_attach(work_frame, coord_frame):
+    data = work_frame.copy()
+    data['Well Key'] = data['Pattern'].map(spatial_pattern_well)
+    data['Reservoir Key'] = data['Reservoir'].map(spatial_res_key)
+    # Require exact well + reservoir where available. Fall back to unique well only.
+    valid = coord_frame.loc[coord_frame['Well Key'].ne('')].copy()
+    exact = valid.drop_duplicates(['Well Key','Reservoir Key'])
+    coords = exact[['Well Key','Reservoir Key','X','Y','Coordinate ID']].rename(columns={'X':'Map X','Y':'Map Y','Coordinate ID':'Matched Coordinate'})
+    data = data.merge(coords, on=['Well Key','Reservoir Key'], how='left', validate='many_to_one')
+    unique = valid.groupby('Well Key').agg(n=('Reservoir Key','nunique'), xx=('X','median'), yy=('Y','median'))
+    fallback = unique.loc[unique.n.eq(1)]
+    missing = data['Map X'].isna() & data['Well Key'].isin(fallback.index)
+    data.loc[missing,'Map X'] = data.loc[missing,'Well Key'].map(fallback.xx)
+    data.loc[missing,'Map Y'] = data.loc[missing,'Well Key'].map(fallback.yy)
+    data.loc[missing,'Matched Coordinate'] = 'Well-only unique fallback'
+    return data
+
+def spatial_to_latlon(frame, epsg):
+    from pyproj import Transformer
+    converter = Transformer.from_crs(f'EPSG:{epsg}', 'EPSG:4326', always_xy=True)
+    out = frame.copy()
+    out['Lon'], out['Lat'] = converter.transform(out['Map X'].to_numpy(dtype=float), out['Map Y'].to_numpy(dtype=float))
+    return out.loc[out['Lat'].between(-90,90) & out['Lon'].between(-180,180)].copy()
+
+def spatial_contours(fig, data, field, levels, opacity):
+    """Contour isolines are generated in projected metres and draped on OSM."""
+    from scipy.interpolate import griddata
+    from scipy.spatial import QhullError
+    from pyproj import Transformer
+    import contourpy
+    xy = data[['Map X','Map Y']].to_numpy(dtype=float)
+    z = data[field].to_numpy(dtype=float)
+    if len(data) < 3 or np.linalg.matrix_rank(xy - xy.mean(axis=0)) < 2:
+        return False
+    nx = 95
+    xx = np.linspace(xy[:,0].min(),xy[:,0].max(),nx)
+    yy = np.linspace(xy[:,1].min(),xy[:,1].max(),nx)
+    X,Y = np.meshgrid(xx,yy)
+    try:
+        Z = griddata(xy,z,(X,Y),method='linear')
+    except (QhullError, ValueError):
+        return False
+    if not np.isfinite(Z).any() or np.nanmax(Z) == np.nanmin(Z): return False
+    generator = contourpy.contour_generator(x=xx,y=yy,z=Z, name='serial')
+    convert = Transformer.from_crs(f'EPSG:{st.session_state.get("map_epsg",32638)}','EPSG:4326',always_xy=True)
+    for value in np.linspace(np.nanmin(Z),np.nanmax(Z),levels+2)[1:-1]:
+        try: lines = generator.lines(float(value))
+        except ValueError: continue
+        for line in lines:
+            if len(line) < 2: continue
+            lon,lat = convert.transform(line[:,0],line[:,1])
+            fig.add_trace(go.Scattermapbox(lon=lon,lat=lat,mode='lines',line=dict(width=2,color='#28384c'),opacity=opacity,
+                hovertemplate=f'{field}: {value:,.2f}<extra>Contour</extra>',showlegend=False))
+    return True
+
+with tabs[8]:
+    st.subheader('Spatial surveillance | Pressure, Delta P, VRR & waterflood')
+    st.caption('Upload the coordinate register once, then filter and map any available numeric field. Existing dashboard calculations and filters are retained.')
+    coord_upload = st.file_uploader('Coordinate register (Excel / CSV)',type=['xlsx','xls','csv'],key='map_coord_upload',
+        help='Use Rumaila_Coordinate_Register.xlsx. WellCorrds contains well locations; CPS Coordinates contains blue-star locations.')
+    if coord_upload is None:
+        st.info('Upload Rumaila_Coordinate_Register.xlsx to show well and CPS locations. Download the editable coordinate template after upload.')
+    else:
+        try:
+            cb = coord_upload.getvalue()
+            csheets = sheet_names(cb, coord_upload.name.rsplit('.',1)[-1].lower())
+            well_sheet = st.selectbox('Well coordinate sheet',csheets,index=csheets.index('WellCorrds') if 'WellCorrds' in csheets else 0,key='map_well_sheet')
+            well_coords = spatial_prepare_coordinates(spatial_read_upload(coord_upload,well_sheet))
+            cps_coords = pd.DataFrame()
+            if 'CPS Coordinates' in csheets:
+                cc = spatial_read_upload(coord_upload,'CPS Coordinates')
+                cps_coords = cc.rename(columns={'Name':'CPS'}).copy()
+                cps_coords['X'] = to_numeric(cps_coords['X']); cps_coords['Y'] = to_numeric(cps_coords['Y'])
+                cps_coords = cps_coords.dropna(subset=['X','Y'])
+            with st.expander('Edit well coordinates / import corrections',expanded=False):
+                st.caption('Edit X and Y directly, or download and upload an amended coordinate table. The original file is not modified.')
+                st.download_button('Download editable coordinate CSV',well_coords[['Coordinate ID','X','Y']].to_csv(index=False).encode('utf-8-sig'),
+                                   file_name='Well_Coordinate_Edit_Template.csv',mime='text/csv',key='map_coord_template')
+                coord_fix = st.file_uploader('Optional corrected coordinate CSV / Excel',type=['csv','xlsx','xls'],key='map_coord_fix')
+                if coord_fix:
+                    updated = spatial_prepare_coordinates(spatial_read_upload(coord_fix))
+                    well_coords = pd.concat([well_coords.loc[~well_coords['Coordinate ID'].isin(updated['Coordinate ID'])],updated],ignore_index=True)
+                edit_coord = st.checkbox('Edit coordinates in the app',value=False,key='map_edit_coords')
+                if edit_coord:
+                    editable = st.data_editor(well_coords[['Coordinate ID','X','Y']],num_rows='dynamic',hide_index=True,
+                                              use_container_width=True,height=380,key='map_coord_editor')
+                    well_coords = spatial_prepare_coordinates(editable)
+            st.markdown('#### Map controls')
+            m1,m2,m3,m4 = st.columns(4)
+            with m1:
+                epsg = st.number_input('Coordinate EPSG',min_value=1000,max_value=999999,value=32638,step=1,key='map_epsg',
+                    help='Default EPSG:32638 (UTM zone 38N). Verify source coordinate reference before interpreting street alignment.')
+                style = st.selectbox('Basemap',['OpenStreetMap streets','Carto light','Carto dark','No street map'],key='map_style')
+            with m2:
+                mode = st.selectbox('Map type',['Bubble','Filled colour','Contour','Filled colour + contours'],key='map_mode')
+                level = st.selectbox('Map granularity',['Pattern / well','Well + reservoir'],key='map_level')
+            with m3:
+                show_cps = st.checkbox('Show CPS as blue stars',True,key='map_show_cps')
+                show_labels = st.checkbox('Show well labels',False,key='map_show_labels')
+            with m4:
+                bubble_max = st.slider('Maximum bubble size',8,60,26,key='map_bubble_size')
+                map_height = st.slider('Map height',450,1100,730,step=25,key='map_height')
+            if epsg == 32638:
+                st.caption('CRS note: the register describes its coordinates as “Local Rectangular” (units unspecified). EPSG:32638 is an assumed interpretation, not verified survey metadata. Check alignment before operational use.')
+            points = spatial_attach(work,well_coords)
+            # Preserve the original raw source columns, with distinct names to avoid collisions.
+            source_extra = raw.copy()
+            if 'Source Row' in points.columns:
+                source_extra.index = np.arange(len(source_extra))
+                for column in source_extra.columns:
+                    if column not in points.columns and len(source_extra)>=len(df):
+                        lookup = dict(zip(df['Source Row'],source_extra.iloc[df['Source Row'].to_numpy(dtype=int)-2][column].tolist()))
+                        points['Source: '+str(column)] = points['Source Row'].map(lookup)
+            points['Watercut (%)'] = points['Watercut Calculated'] * 100
+            points['Injection (mbd)'] = points['Injection'] / n_days / 1000
+            points['Supported Oil (mbd)'] = points['Supported'] / n_days / 1000
+            points['Produced Oil (mbd)'] = points['Oil'] / n_days / 1000
+            points['Delta P (Res P - Psat)'] = points['Res Pressure'] - points['Psat']
+            # Prefer a source-supplied Delta P when available; otherwise computed pressure margin.
+            points['Delta P (psi)'] = points['Delta P'].combine_first(points['Delta P (Res P - Psat)'])
+            points['VRR (reported)'] = points['VRR']
+            points['Reservoir Pressure (psi)'] = points['Res Pressure']
+            points['Injection (stb)'] = points['Injection']
+            points['Supported Oil (stb)'] = points['Supported']
+            points['VoW (stb/stb)'] = safe_ratio(points['Supported'],points['Injection'])
+            nmissing = int(points['Map X'].isna().sum())
+            st.caption(f'Coordinate matching: {len(points)-nmissing:,} of {len(points):,} selected Pattern rows matched; {nmissing:,} unmatched. Ambiguous well identifiers are not guessed.')
+            numeric_fields = [c for c in points.columns if pd.api.types.is_numeric_dtype(points[c]) and c not in
+                ('X','Y','Map X','Map Y','Source Row','Manifold CPS mismatch') and not c.startswith('Source:')]
+            numeric_fields += [c for c in points.columns if c.startswith('Source:') and pd.to_numeric(points[c],errors='coerce').notna().any()]
+            priorities = ['Reservoir Pressure (psi)','Delta P (psi)','VRR (reported)','Injection (mbd)','Supported Oil (mbd)',
+                          'Injection (stb)','Supported Oil (stb)','VoW (stb/stb)','Oil','Water','FBHP Trend']
+            numeric_fields = list(dict.fromkeys([c for c in priorities if c in numeric_fields] + sorted(numeric_fields)))
+            f1,f2,f3,f4 = st.columns(4)
+            with f1: field = st.selectbox('Parameter to map (all numeric columns)',numeric_fields,key='map_metric')
+            with f2: exclude_zero = st.checkbox('Exclude zero values',value=True,key='map_exclude_zero',
+                         help='Always on by default, especially for pressure and Delta P; missing values are also excluded.')
+            with f3: palette = st.selectbox('Colour scale',['Turbo','Viridis','RdYlGn','Plasma','Cividis','RdBu'],key='map_palette')
+            with f4: label_size = st.slider('Label size',8,18,11,key='map_label_size')
+            f5,f6,f7 = st.columns(3)
+            with f5: selected_manifolds = st.multiselect('Manifold filter',sorted(points['Manifold'].dropna().unique()),default=sorted(points['Manifold'].dropna().unique()),key='map_manifold_filter')
+            with f6: min_value = st.number_input('Minimum mapped value (optional)',value=0.0,key='map_min_val')
+            with f7: use_min = st.checkbox('Apply minimum threshold',False,key='map_use_min')
+            points = points.loc[points['Manifold'].isin(selected_manifolds)].copy()
+            points[field] = pd.to_numeric(points[field],errors='coerce')
+            valid = points.dropna(subset=['Map X','Map Y',field]).replace([np.inf,-np.inf],np.nan).dropna(subset=[field])
+            if exclude_zero: valid = valid.loc[valid[field].ne(0)]
+            if use_min: valid = valid.loc[valid[field].ge(min_value)]
+            if level == 'Well + reservoir' and not valid.empty:
+                sum_names = {'Oil','Water','Injection','Supported','Injection (stb)','Supported Oil (stb)','Injection (mbd)','Supported Oil (mbd)','Produced Oil (mbd)'}
+                keys = ['Well Key','Reservoir','CPS']
+                agg = 'sum' if field in sum_names else 'mean'
+                valid = valid.groupby(keys,as_index=False).agg({'Map X':'median','Map Y':'median',field:agg,'Pattern':'first','Manifold':'first'})
+            if valid.empty:
+                st.warning('No nonzero values with matched well coordinates for this selection. Check the coordinate join and filters.')
+            else:
+                valid = spatial_to_latlon(valid,epsg)
+                if valid.empty: st.error('Coordinates cannot be converted into valid latitude/longitude. Check the CRS.')
+                else:
+                    st.caption(f'{len(valid):,} mapped points | {field} | {mode} | blue stars = CPS locations')
+                    style_map = {'OpenStreetMap streets':'open-street-map','Carto light':'carto-positron','Carto dark':'carto-darkmatter','No street map':'white-bg'}
+                    color_range = [float(valid[field].min()),float(valid[field].max())]
+                    if color_range[0] == color_range[1]: color_range[1] += max(1,abs(color_range[0])*.01)
+                    if mode.startswith('Filled'):
+                        figmap = px.density_mapbox(valid,lat='Lat',lon='Lon',z=field,radius=28,zoom=9,
+                              color_continuous_scale=palette,range_color=color_range,opacity=.65,
+                              hover_name='Pattern',hover_data=['Reservoir','CPS','Manifold'])
+                        st.caption('Filled colour uses a spatially smoothed density surface, not a measured pressure grid. Interpret cautiously near boundaries and sparse points.')
+                    else:
+                        figmap = go.Figure()
+                    vals = valid[field].to_numpy(dtype=float)
+                    size = np.full(len(valid),max(6,bubble_max*.52))
+                    if mode == 'Bubble':
+                        vmin,vmax = np.nanmin(vals),np.nanmax(vals)
+                        size = 8 + (bubble_max-8)*np.sqrt(np.clip((vals-vmin)/(vmax-vmin) if vmax>vmin else np.ones(len(vals))*.5,0,1))
+                    figmap.add_trace(go.Scattermapbox(lat=valid['Lat'],lon=valid['Lon'],mode='markers+text' if show_labels else 'markers',
+                        text=valid['Pattern'] if show_labels else None,textposition='top right',textfont=dict(size=label_size,color='#182536'),
+                        customdata=valid[['Pattern','Reservoir','CPS','Manifold',field]].astype(str).to_numpy(),
+                        hovertemplate='<b>%{customdata[0]}</b><br>Reservoir: %{customdata[1]}<br>CPS: %{customdata[2]}<br>Manifold: %{customdata[3]}<br>'+field+': %{customdata[4]}<extra></extra>',
+                        marker=dict(size=size,color=vals,colorscale=palette,cmin=color_range[0],cmax=color_range[1],showscale=True,
+                                    colorbar=dict(title=field,thickness=15,x=1.01),opacity=.86),name='Well / Pattern'))
+                    if mode in ('Contour','Filled colour + contours'):
+                        nlevels = st.slider('Contour intervals',3,18,9,key='map_contour_levels')
+                        if not spatial_contours(figmap,valid,field,nlevels,.85):
+                            st.warning('Contour interpolation needs at least 3 non-collinear points with different values. Showing points instead.')
+                        else:
+                            st.caption('Contours are linear interpolations within the convex hull of available wells; no extrapolation outside data coverage.')
+                    if show_cps and not cps_coords.empty:
+                        cp = cps_coords.loc[cps_coords['CPS'].isin(selected_cps)].rename(columns={'X':'Map X','Y':'Map Y'}).copy()
+                        cp = spatial_to_latlon(cp,epsg)
+                        figmap.add_trace(go.Scattermapbox(lat=cp['Lat'],lon=cp['Lon'],mode='markers+text',text=cp['CPS'],textposition='top right',
+                             textfont=dict(size=13,color='#1454c4'),marker=dict(size=17,symbol='star',color='#1464E9',opacity=1),
+                             hovertemplate='<b>%{text}</b><extra>CPS</extra>',name='CPS (blue star)'))
+                    figmap.update_layout(mapbox=dict(style=style_map[style],center=dict(lat=float(valid['Lat'].mean()),lon=float(valid['Lon'].mean())),zoom=9),
+                        height=map_height,margin=dict(l=0,r=80,t=10,b=0),legend=dict(orientation='h',y=-.04),
+                        paper_bgcolor=cfg.paper,font=dict(family=cfg.font,color=cfg.text))
+                    st.plotly_chart(figmap,use_container_width=True,key='spatial_map',config={'displaylogo':False,'toImageButtonOptions':{'format':'png','scale':2}})
+                    st.download_button('Download interactive map (HTML)',figmap.to_html(full_html=True,include_plotlyjs=True).encode('utf-8'),
+                        file_name='Rumaila_'+keyify(field)+'_map.html',mime='text/html',key='map_html')
+                    st.download_button('Download mapped data (CSV)',valid.to_csv(index=False).encode('utf-8-sig'),
+                        file_name='Rumaila_Map_Data.csv',mime='text/csv',key='map_csv')
+                    with st.expander('Mapped values and coordinate QC',expanded=False):
+                        st.dataframe(valid,use_container_width=True,hide_index=True,height=330)
+            with st.expander('Unmatched patterns / coordinates',expanded=False):
+                st.dataframe(points.loc[points['Map X'].isna(),['Pattern','Reservoir','CPS','Well Key']],use_container_width=True,hide_index=True)
+        except Exception as exc:
+            st.error(f'Map setup error: {exc}')
+            st.caption('Check sheet headers, coordinate reference system and optional packages (pyproj, scipy, contourpy).')
 
 # -----------------------------------------------------------------------------
 # Export all selected rows and rollups with calculation assumptions / QC.
