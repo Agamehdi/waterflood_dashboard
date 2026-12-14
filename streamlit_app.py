@@ -364,7 +364,7 @@ def analytical_waterflood(frame: pd.DataFrame, bo_by_reservoir: dict[str, float]
            = Bwi / (Bo + WC/(1-WC)*Bwp + delta_gor*Bg).
     Qo,Qw are period stock-tank stb; Qg=delta_gor*Qo scf, Bg rb/scf.
     Returned 'BP Supported' is an *ideal-model equivalent*, NOT observed incremental oil.
-    An injection-weighted rollup uses SUM(BP Supported)/SUM(Injection).
+    At CPS level, sum Bwi*Qo and reservoir offtake across positive-injection Patterns before division.
     """
     out = frame.copy()
     out["Bo"] = out["Reservoir"].map(bo_by_reservoir)
@@ -385,6 +385,12 @@ def analytical_waterflood(frame: pd.DataFrame, bo_by_reservoir: dict[str, float]
     out["BP Oil Supported (stb)"] = (analytical * inj).where(inj.gt(0))
     out["BP Oil Supported (stb)"] = out["BP Oil Supported (stb)"].where(~inj.eq(0), 0.0)
     out["BP Gas Term (rb)"] = gas_reservoir_volume
+    # Excel CPS fluid-balance scope: only positive-injection patterns.
+    eligible = inj.gt(0) & valid
+    out["BP Eligible Oil (stb)"] = oi.where(eligible, 0.0)
+    out["BP Eligible Offtake (rb)"] = total_reservoir_offtake.where(eligible, 0.0)
+    out["BP Eligible Injection (stb)"] = inj.where(eligible, 0.0)
+    out["BP Bwi"] = float(bwi)
     return out
 
 
@@ -413,6 +419,9 @@ def rollup(frame: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
         sum_cols += ["BP Oil Supported (stb)"]
     if "Existing Supported" in frame.columns:
         sum_cols += ["Existing Supported"]
+    for bp_col in ("BP Eligible Oil (stb)", "BP Eligible Offtake (rb)", "BP Eligible Injection (stb)"):
+        if bp_col in frame.columns:
+            sum_cols.append(bp_col)
     aggs: dict[str, object] = {c: (lambda x: x.sum(min_count=1)) for c in sum_cols}
     for col in ("VRR", "Res Pressure", "Psat", "Delta P", "FBHP Trend"):
         aggs[col] = "mean"  # Informational only; NOT a recomputed reservoir-condition VRR.
@@ -427,9 +436,16 @@ def rollup(frame: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
     result["Watercut"] = safe_ratio(result["Water"], result["Liquid"])
     result["VoW Technical"] = safe_ratio(result["Supported"], result["Injection"])
     if "BP Oil Supported (stb)" in result:
-        result["BP VoW (raw)"] = safe_ratio(result["BP Oil Supported (stb)"], result["Injection"])
-    if "Existing Supported" in result:
-        result["Existing VoW (raw)"] = safe_ratio(result["Existing Supported"], result["Injection"])
+        # Exact Excel method: SUM(Bwi * produced oil) / SUM(reservoir offtake).
+        # Do NOT injection-weight individual pattern ratios at CPS/manifold level.
+        result["BP VoW (raw)"] = safe_ratio(
+            result["BP Eligible Oil (stb)"] * float(frame["BP Bwi"].iloc[0]),
+            result["BP Eligible Offtake (rb)"])
+        result["BP Oil Supported (stb)"] = result["BP VoW (raw)"] * result["BP Eligible Injection (stb)"]
+        if BP_SELECTED:
+            result["Supported"] = result["BP Oil Supported (stb)"]
+            result["VoW Technical"] = result["BP VoW (raw)"]
+
     # Raw ratio is kept for engineering QC; 0–1 score added later for charts.
     result["Production vs Agreed"] = result["Oil"] - result["Agreed Target"]
     result["Production vs RMT"] = result["Oil"] - result["RMT Target"]
@@ -545,7 +561,7 @@ def file_download_excel(patterns: pd.DataFrame, cps: pd.DataFrame, manifold: pd.
         ("Selected method", method),
         ("BP slide Eq. 10", "VoW_BP = Bwi*Qo / (Bo*Qo + Bwp*Qw + Bg*Qg), volumes matched over reporting period."),
         ("BP slide Eq. 11", "VoW_BP = Bwi/(Bo + Bwp*WC/(1-WC) + Bg*(Rp-Rs))."),
-        ("BP analytical support", "Model-equivalent Oil Supported = VoW_BP * actual injected water. Not measured incremental oil."),
+        ("BP analytical support", "CPS BP VoW uses summed fluid balance over injecting patterns; equivalent supported oil = group BP VoW * group injection. Not measured incremental oil."),
         ("BP assumptions", "Ideal displacement; constant pressure; no aquifer/gas injection/expansion in simplified Eq. 10/11."),
         ("Bwi injected water FVF (rb/stb)", f"{bwi:.6f}"),
         ("Bwp produced water FVF (rb/stb)", f"{bwp:.6f}"),
@@ -840,12 +856,14 @@ if filtered.empty:
 work = support_scenario(filtered, method, share)
 if exclude_zero_supported and method.startswith("Produced Oil"):
     work.loc[work["Injection"].isna() | work["Injection"].le(0), "Supported"] = 0.0
-work["Existing Supported"] = work["Supported"].copy()
+# Stable baseline independent of the selected calculation method.
+work["Existing Supported"] = work["Oil"].where(work["Injection"].gt(0), 0.0)
 if method == BP_ANALYTICAL_METHOD and exclude_zero_supported:
     # Compare against the same zero-injection-excluded produced-oil baseline.
     work.loc[work["Injection"].isna() | work["Injection"].le(0), "Existing Supported"] = 0.0
 work = analytical_waterflood(work, bo_by_reservoir, bp_bwi, bp_bwp, bp_delta_gor, bp_bg)
-if method == BP_ANALYTICAL_METHOD:
+BP_SELECTED = method == BP_ANALYTICAL_METHOD
+if BP_SELECTED:
     work["Supported"] = work["BP Oil Supported (stb)"]
 pat = attach_display(rollup(work, ["Pattern", "CPS", "Reservoir", "Manifold"]), factor, n_months, period, n_days)
 cps = attach_display(rollup(work, ["CPS"]), factor, n_months, period, n_days)
@@ -874,7 +892,15 @@ total_oil = float(work["Oil"].sum())
 total_water = float(work["Water"].sum())
 total_inj = float(work["Injection"].sum())
 total_supported = float(work["Supported"].sum())
-weighted_vow = total_supported / total_inj if total_inj > 0 else np.nan
+if BP_SELECTED:
+    # Reconcile the headline to Excel's all-pattern fluid balance, not the
+    # sum of pattern-level equivalent supported volumes.
+    eligible_oil = work["BP Eligible Oil (stb)"].sum()
+    eligible_offtake = work["BP Eligible Offtake (rb)"].sum()
+    weighted_vow = bp_bwi * eligible_oil / eligible_offtake if eligible_offtake > 0 else np.nan
+    total_supported = weighted_vow * total_inj if np.isfinite(weighted_vow) else np.nan
+else:
+    weighted_vow = total_supported / total_inj if total_inj > 0 else np.nan
 
 # QC over ORIGINAL rows, scoped to selected CPS/reservoir/pattern.
 qc_frames = []
@@ -973,6 +999,27 @@ with tabs[0]:
                     "Actual injection rate (mbd)", show_legend=False, height=480)
         injection_rate.update_yaxes(rangemode="tozero")
         plot(injection_rate, "overview_actual_injection_rate")
+    st.markdown("### Additional CPS indicators")
+    vow_method_chart = st.selectbox("Value of Water method", ["BP fluid balance (Excel)", "Produced Oil / Injection"], key="overview_vow_method")
+    vow_scale_chart = st.radio("Value of Water scale", ["Raw (stb/stb)", "Normalized (0–1)"], horizontal=True, key="overview_vow_scale")
+    chart_vow = cps["BP VoW (raw)"].copy() if vow_method_chart.startswith("BP") else safe_ratio(cps["Existing Supported"], cps["Injection"])
+    if vow_scale_chart.startswith("Normalized"):
+        vmax = chart_vow[chart_vow.gt(0)].max()
+        chart_vow = chart_vow / vmax if pd.notna(vmax) and vmax > 0 else chart_vow * np.nan
+    extra_left, extra_middle, extra_right = st.columns(3)
+    def overview_extra_bar(data, title, ylabel, color, key, digits=2):
+        fig = go.Figure(go.Bar(x=cps["CPS"], y=data, marker_color=color,
+            text=[f"{v:,.{digits}f}" if pd.notna(v) else "" for v in data], textposition="outside"))
+        apply_style(fig, cfg, title, "CPS", ylabel, show_legend=False, height=480)
+        fig.update_yaxes(rangemode="tozero")
+        plot(fig, key)
+    with extra_left:
+        overview_extra_bar(cps["VRR"], "Reported VRR — by CPS", "Mean reported Pattern VRR", "#8E62A6", "overview_extra_vrr")
+    with extra_middle:
+        overview_extra_bar(chart_vow, "Value of Water — by CPS", "Value of Water (0–1)" if vow_scale_chart.startswith("Normalized") else "Value of Water (stb/stb)", "#159579", "overview_extra_vow", 3)
+    with extra_right:
+        overview_extra_bar(cps["Water Display"], "Produced Water — by CPS", f"Produced Water ({period_label})", water_color, "overview_extra_water", 1)
+    st.caption("VRR is the arithmetic mean of source Pattern VRR, not a reservoir-volume recalculation. Value of Water method and normalization are independently selectable; Produced Water follows the global unit/period setting.")
     st.caption(
         "Volumes are aggregated by CPS from the Pattern names. Water cut is recomputed from produced water / "
         "(produced oil + produced water). Actual injection rate = uploaded injected-water volume / "
@@ -1329,27 +1376,18 @@ with tabs[1]:
 # Every ranking exposes both VoW definitions and all meaningful numeric parameters.
 # Units are retained; normalized VoW is a separate selectable metric, never a replacement.
 RANK_METRICS = {
-    "VoW Normalized": "VoW Normalized (0–1)",
-    "VoW Technical": "VoW Raw (stb/stb)",
-    "Supported Display": f"Oil Supported ({period_label})",
+    "VoW Technical": "Value of Water (stb/stb)",
+    "VoW Normalized": "Value of Water (normalized 0–1)",
     "Oil Display": f"Produced Oil ({period_label})",
     "Water Display": f"Produced Water ({period_label})",
     "Injection Display": f"Injected Water ({period_label})",
-    "Supported mbd": "Oil Supported (mbd)",
-    "Injection mbd": "Water Injection (mbd)",
-    "Watercut": "Watercut (fraction)",
-    "VRR": "Mean reported VRR",
+    "Supported Display": f"Oil Supported ({period_label})",
+    "VRR": "Reported VRR (Pattern mean)",
+    "Watercut": "Produced Watercut (fraction)",
     "Res Pressure": "Reservoir Pressure (psi)",
-    "Psat": "Saturation Pressure (psi)",
     "Delta P": "Pressure Margin (psi)",
-    "FBHP Trend": "FBHP Trend (psi/day)",
-    "Agreed Target": "Agreed Target (stb/period)",
-    "RMT Target": "RMT Target (stb/period)",
-    "Production vs Agreed": "Oil vs Agreed Target (stb/period)",
-    "Production vs RMT": "Oil vs RMT Target (stb/period)",
-    "BP VoW (raw)": "BP Analytical VoW (stb/stb)",
-    "Existing VoW (raw)": "Existing VoW (stb/stb)",
 }
+
 def ranking_options(frame):
     return [k for k in RANK_METRICS if k in frame.columns and pd.api.types.is_numeric_dtype(frame[k])]
 
@@ -1542,8 +1580,7 @@ with tabs[6]:
                 "Gas is omitted by default rather than assuming a nonzero GOR.")
     st.latex(r"Q_{o,\mathrm{supported,BP}}^{\mathrm{equiv}}=Q_{wi,\mathrm{actual}}\times\mathrm{VoW}_{BP}")
     st.markdown("The analytical calculation is made separately for every Pattern using its Reservoir-specific `Bo`. "
-                "At CPS or Manifold level we **sum the BP-equivalent supported-oil volumes** and divide by "
-                "summed injected water; we do not average FVFs, pattern VoW scores or normalized scores.")
+                "At CPS or Manifold level we **sum produced oil and reservoir-condition fluid offtake for injecting Patterns**, then divide Bwi × summed oil by summed offtake. We do not average Pattern ratios.")
     st.dataframe(pd.DataFrame([{"Reservoir": k, "Bo (rb/stb)": v} for k,v in bo_by_reservoir.items()]),
                  use_container_width=True, hide_index=True)
     st.caption(f"Bwi = {bp_bwi:.3f} rb/stb; Bwp = {bp_bwp:.3f} rb/stb; "
@@ -1621,12 +1658,14 @@ with tabs[7]:
     st.caption("BP slides' ideal-displacement equation (Eq. 10/11). "
                "Shows analytical results even when the original method is selected elsewhere.")
     st.latex(r"\mathrm{VoW}_{BP}=\frac{B_{wi}\,Q_o}{B_o Q_o+B_{wp}Q_w+B_g Q_g}")
-    compare = cps[["CPS", "Patterns", "Injection", "BP VoW (raw)", "Existing VoW (raw)"]].copy()
-    long_compare = compare.melt(id_vars="CPS", value_vars=["BP VoW (raw)", "Existing VoW (raw)"],
+    compare = cps[["CPS", "Patterns", "Injection", "BP VoW (raw)", "Existing Supported"]].copy()
+    compare["Produced Oil / Injection (raw)"] = safe_ratio(compare["Existing Supported"], compare["Injection"])
+    compare = compare.drop(columns="Existing Supported")
+    long_compare = compare.melt(id_vars="CPS", value_vars=["BP VoW (raw)", "Produced Oil / Injection (raw)"],
                                 var_name="Method", value_name="Raw VoW (stb/stb)")
     fig_bp = px.bar(long_compare, x="CPS", y="Raw VoW (stb/stb)", color="Method", barmode="group",
-                    color_discrete_map={"BP VoW (raw)": "#12A6A4", "Existing VoW (raw)": "#8D62A6"})
-    apply_style(fig_bp, cfg, "CPS VoW | BP analytical vs existing definition", "CPS", "Raw VoW (stb/stb)")
+                    color_discrete_map={"BP VoW (raw)": "#12A6A4", "Produced Oil / Injection (raw)": "#8D62A6"})
+    apply_style(fig_bp, cfg, "CPS Value of Water | fluid balance vs produced-oil proxy", "CPS", "Raw VoW (stb/stb)")
     plot(fig_bp, "bp_comparison_cps")
     b1, b2 = st.columns(2)
     with b1:
@@ -1644,7 +1683,7 @@ with tabs[7]:
                  use_container_width=True, hide_index=True, height=420)
     st.info("The BP result is a fluid-balance estimate under ideal displacement and constant-pressure "
             "assumptions. Mixed-reservoir CPS/Manifold scores are aggregated from the Pattern-level "
-            "water-injection-weighted equivalent volumes, not averaged Bo values.")
+            "summed eligible produced oil and reservoir fluid offtake, not averaged Pattern ratios.")
 
 
 
