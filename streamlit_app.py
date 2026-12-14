@@ -1442,9 +1442,10 @@ with tabs[3]:
         apply_style(cps_fig, cfg, "CPS ranking — selected metric", RANK_METRICS[cps_rank_measure], "CPS", show_legend=False, height=460)
         if cps_rank_measure == "VoW Normalized":
             cps_fig.update_xaxes(range=[0, 1])
-        plot(cps_fig, "cps_ranking")
+        left_rank, right_rank = st.columns(2, gap="medium")
+        with left_rank:
+            plot(cps_fig, "cps_ranking")
         # Dedicated VRR ranking, independent of the metric selected above.
-        st.markdown("### VRR ranking by CPS")
         vrr_rank = valid_cps.loc[valid_cps["VRR"].notna(), ["CPS", "VRR"]].sort_values("VRR", ascending=True)
         if not vrr_rank.empty:
             vrr_fig = go.Figure(go.Bar(
@@ -1452,9 +1453,11 @@ with tabs[3]:
                 marker_color=[cps_colors.get(c, "#789") for c in vrr_rank["CPS"]],
                 text=vrr_rank["VRR"].map(lambda v: f"{v:,.3f}"), textposition="outside"))
             apply_style(vrr_fig, cfg, "VRR ranking — by CPS", "Reported VRR (Pattern mean)", "CPS", show_legend=False, height=460)
-            plot(vrr_fig, "cps_vrr_ranking")
+            with right_rank:
+                plot(vrr_fig, "cps_vrr_ranking")
         else:
-            st.info("No reported VRR data available for the current CPS selection.")
+            with right_rank:
+                st.info("No reported VRR data available for the current CPS selection.")
         st.caption("VRR values are means of reported Pattern VRR, not recomputed reservoir-condition VRR.")
         cpstable = ranking_table(rank_cps, ["Rank", "CPS", "Patterns"])
         cpstable = cpstable.rename(columns={"Supported Display": f"Supported ({period_label})", "Oil Display": f"Oil ({period_label})",
