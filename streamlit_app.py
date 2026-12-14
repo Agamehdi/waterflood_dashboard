@@ -1461,8 +1461,8 @@ with tabs[3]:
         st.caption("VRR values are means of reported Pattern VRR, not recomputed reservoir-condition VRR.")
         # Live priority table: CPS / Manifold / Reservoir, ranked by the
         # Excel-aligned BP fluid-balance Value of Water (not fixed slide order).
-        st.markdown("### Value of Water priority — CPS / Manifold / Reservoir")
-        st.caption("Live ranking by BP Value of Water, highest first. Each distinct CPS / Manifold / Reservoir combination is ranked separately; source filters apply.")
+        st.markdown("### Water Injection Priority — CPS / Manifold / Reservoir")
+        st.caption("Select a ranking criterion or a weighted combination. Each distinct CPS / Manifold / Reservoir combination is evaluated separately; source filters apply.")
         priority_source = work.loc[
             work["Injection"].gt(0) & work["Manifold"].ne("Unmapped")
             & work["Reservoir"].notna()
@@ -1472,24 +1472,89 @@ with tabs[3]:
         else:
             priority_groups = rollup(priority_source, ["CPS", "Manifold", "Reservoir"])
             priority_groups = priority_groups.loc[priority_groups["BP VoW (raw)"].notna()].copy()
+            # Ranking inputs use the same CPS / Manifold / Reservoir scope.
+            # Mean Pattern VRR is informational; it is not a volume-balanced VRR.
+            priority_groups["Oil Supported (Mstb)"] = priority_groups["BP Oil Supported (stb)"] / 1000.0
+            priority_groups["Reservoir Pressure (psi)"] = priority_groups["Res Pressure"]
+            priority_groups["Reported VRR"] = priority_groups["VRR"]
+            priority_groups["Value of Water"] = priority_groups["BP VoW (raw)"]
+            priority_mode = st.selectbox(
+                "Rank priority table by",
+                ["Combined water-injection priority (recommended)",
+                 "BP Value of Water (highest first)",
+                 "Reservoir Pressure (lowest first)",
+                 "Oil Supported (highest first)",
+                 "VRR (lowest first)"],
+                key="priority_table_ranking_method")
+            with st.expander("Combined priority weights and methodology", expanded=False):
+                st.caption("Each indicator is ranked within the currently selected groups. Higher VoW / oil support and lower pressure / VRR increase urgency. Scores are relative, not calibrated forecasts.")
+                wa, wb, wc, wd = st.columns(4)
+                with wa:
+                    w_vow = st.number_input("VoW weight (%)", 0, 100, 30, 5, key="priority_w_vow")
+                with wb:
+                    w_pressure = st.number_input("Low pressure weight (%)", 0, 100, 30, 5, key="priority_w_pressure")
+                with wc:
+                    w_support = st.number_input("Oil supported weight (%)", 0, 100, 25, 5, key="priority_w_support")
+                with wd:
+                    w_vrr = st.number_input("Low VRR weight (%)", 0, 100, 15, 5, key="priority_w_vrr")
+            weights = {"Value of Water":w_vow, "Reservoir Pressure (psi)":w_pressure,
+                       "Oil Supported (Mstb)":w_support, "Reported VRR":w_vrr}
+            # Percentile rank is robust to different units and avoids one
+            # extreme outlier dominating the entire operational shortlist.
+            directions = {"Value of Water":True, "Reservoir Pressure (psi)":False,
+                          "Oil Supported (Mstb)":True, "Reported VRR":False}
+            weighted_sum = pd.Series(0.0, index=priority_groups.index)
+            available_weight = pd.Series(0.0, index=priority_groups.index)
+            for metric, weight in weights.items():
+                values = pd.to_numeric(priority_groups[metric], errors="coerce").replace([np.inf,-np.inf],np.nan)
+                valid = values.notna()
+                if valid.sum() > 1 and values[valid].nunique() > 1:
+                    scores = values.rank(pct=True, ascending=directions[metric])
+                    # rank(pct=True, ascending=True) gives highest value highest score.
+                    # For low-first metrics ascending=False gives lowest value highest score.
+                elif valid.sum() > 0:
+                    scores = pd.Series(0.5, index=values.index)
+                else:
+                    scores = pd.Series(np.nan, index=values.index)
+                priority_groups[metric + " score"] = scores * 100
+                weighted_sum += scores.fillna(0) * weight
+                available_weight += valid.astype(float) * weight
+            priority_groups["Combined Score"] = (100 * weighted_sum / available_weight.where(available_weight.gt(0))).round(1)
+            priority_groups["Data Coverage (%)"] = (100 * available_weight / max(sum(weights.values()), 1)).round(0)
+            if sum(weights.values()) == 0:
+                st.warning("All weights are zero. Using equal weights for the combined ranking.")
+                priority_groups["Combined Score"] = priority_groups[[k+" score" for k in weights]].mean(axis=1)
+            sort_map = {
+                "Combined water-injection priority (recommended)": ("Combined Score", False),
+                "BP Value of Water (highest first)": ("Value of Water", False),
+                "Reservoir Pressure (lowest first)": ("Reservoir Pressure (psi)", True),
+                "Oil Supported (highest first)": ("Oil Supported (Mstb)", False),
+                "VRR (lowest first)": ("Reported VRR", True)}
+            sort_col, sort_ascending = sort_map[priority_mode]
             priority_groups = priority_groups.sort_values(
-                ["BP VoW (raw)", "CPS", "Manifold", "Reservoir"],
-                ascending=[False, True, True, True]).reset_index(drop=True)
+                [sort_col, "Value of Water", "CPS", "Manifold", "Reservoir"],
+                ascending=[sort_ascending, False, True, True, True], na_position="last").reset_index(drop=True)
             priority_groups.insert(0, "Priority", np.arange(1, len(priority_groups) + 1))
-            st.caption(f"{len(priority_groups)} unique CPS / Manifold / Reservoir combinations | Reservoirs: Upper Shale, Mishrif, Main Pay")
+            if priority_mode.startswith("Combined") and priority_groups["Data Coverage (%)"].lt(100).any():
+                st.warning("Some groups have missing pressure or VRR data. Combined scores reweight available inputs; check Data Coverage before operational scheduling.")
+            st.caption(f"{len(priority_groups)} unique CPS / Manifold / Reservoir combinations | Ranked by: {priority_mode}")
             from html import escape as _priority_escape
             def _priority_html(part):
-                header = "".join(f"<th>{h}</th>" for h in ("Priority", "CPS", "Manifold", "Reservoir", "Value of Water"))
+                header = "".join(f"<th>{h}</th>" for h in ("Priority", "CPS", "Manifold", "Reservoir", "Value of Water", "Pressure (psi)", "Oil Support (Mstb)", "VRR", "Score"))
                 rows = []
                 for _, item in part.iterrows():
                     priority = int(item["Priority"])
                     bg = "#e2eee7" if priority <= 3 else ("#f7f5f1" if priority % 2 else "#edf1f5")
                     cells = (str(priority), str(item["CPS"]), str(item["Manifold"]),
-                             str(item["Reservoir"]), f'{item["BP VoW (raw)"]:.3f}')
+                             str(item["Reservoir"]), f'{item["BP VoW (raw)"]:.3f}',
+                             f'{item["Reservoir Pressure (psi)"]:,.0f}' if pd.notna(item["Reservoir Pressure (psi)"]) else "N/A",
+                             f'{item["Oil Supported (Mstb)"]:,.1f}' if pd.notna(item["Oil Supported (Mstb)"]) else "N/A",
+                             f'{item["Reported VRR"]:.2f}' if pd.notna(item["Reported VRR"]) else "N/A",
+                             f'{item["Combined Score"]:.1f}' if pd.notna(item["Combined Score"]) else "N/A")
                     rows.append(f'<tr style="background:{bg}">' + "".join(
                         f'<td>{_priority_escape(v)}</td>' for v in cells) + '</tr>')
                 return ('<div style="overflow-x:auto"><table style="width:100%;border-collapse:separate;'
-                        'border-spacing:2px;font-size:13px;color:#2c405a">'
+                        'border-spacing:2px;font-size:11px;color:#2c405a">'
                         '<thead><tr style="background:#2c405a;color:white">' + header +
                         '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>')
             st.markdown("""<style>
@@ -1502,7 +1567,8 @@ with tabs[3]:
                 st.markdown(_priority_html(priority_groups.iloc[:half]), unsafe_allow_html=True)
             with right_priority:
                 st.markdown(_priority_html(priority_groups.iloc[half:]), unsafe_allow_html=True)
-            st.caption("Ranking logic: SUM(Bwi × produced oil) / SUM(Bo × produced oil + Bwp × produced water + gas term), using injecting Patterns. Higher VoW ranks first. This is a VoW-only ranking, not an operational execution priority.")
+            st.caption("Ranking is a screening priority, not an automatic instruction to increase injection. Confirm injectivity, fracture-pressure limits, well integrity, manifold/CPS capacity, reservoir connectivity and Well Work feasibility with Water Team and Ops before scheduling. VRR is the mean of reported Pattern VRR, not a recomputed voidage balance.")
+            st.download_button("Download priority ranking (CSV)", priority_groups[["Priority", "CPS", "Manifold", "Reservoir", "Value of Water", "Reservoir Pressure (psi)", "Oil Supported (Mstb)", "Reported VRR", "Combined Score", "Data Coverage (%)"]].to_csv(index=False).encode("utf-8-sig"), "water_injection_priority.csv", "text/csv", key="priority_csv_download")
         cpstable = ranking_table(rank_cps, ["Rank", "CPS", "Patterns"])
         cpstable = cpstable.rename(columns={"Supported Display": f"Supported ({period_label})", "Oil Display": f"Oil ({period_label})",
                                              "Water Display": f"Water ({period_label})", "Injection Display": f"Injection ({period_label})",
