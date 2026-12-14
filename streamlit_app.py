@@ -1459,6 +1459,50 @@ with tabs[3]:
             with right_rank:
                 st.info("No reported VRR data available for the current CPS selection.")
         st.caption("VRR values are means of reported Pattern VRR, not recomputed reservoir-condition VRR.")
+        # Live priority table: CPS / Manifold / Reservoir, ranked by the
+        # Excel-aligned BP fluid-balance Value of Water (not fixed slide order).
+        st.markdown("### Value of Water priority — CPS / Manifold / Reservoir")
+        st.caption("Live ranking by BP Value of Water, highest first. Each distinct CPS / Manifold / Reservoir combination is ranked separately; source filters apply.")
+        priority_source = work.loc[
+            work["Injection"].gt(0) & work["Manifold"].ne("Unmapped")
+            & work["Reservoir"].notna()
+        ].copy()
+        if priority_source.empty:
+            st.info("Assign Manifold IDs to injecting Patterns to generate the priority table.")
+        else:
+            priority_groups = rollup(priority_source, ["CPS", "Manifold", "Reservoir"])
+            priority_groups = priority_groups.loc[priority_groups["BP VoW (raw)"].notna()].copy()
+            priority_groups = priority_groups.sort_values(
+                ["BP VoW (raw)", "CPS", "Manifold", "Reservoir"],
+                ascending=[False, True, True, True]).reset_index(drop=True)
+            priority_groups.insert(0, "Priority", np.arange(1, len(priority_groups) + 1))
+            st.caption(f"{len(priority_groups)} unique CPS / Manifold / Reservoir combinations | Reservoirs: Upper Shale, Mishrif, Main Pay")
+            from html import escape as _priority_escape
+            def _priority_html(part):
+                header = "".join(f"<th>{h}</th>" for h in ("Priority", "CPS", "Manifold", "Reservoir", "Value of Water"))
+                rows = []
+                for _, item in part.iterrows():
+                    priority = int(item["Priority"])
+                    bg = "#e2eee7" if priority <= 3 else ("#f7f5f1" if priority % 2 else "#edf1f5")
+                    cells = (str(priority), str(item["CPS"]), str(item["Manifold"]),
+                             str(item["Reservoir"]), f'{item["BP VoW (raw)"]:.3f}')
+                    rows.append(f'<tr style="background:{bg}">' + "".join(
+                        f'<td>{_priority_escape(v)}</td>' for v in cells) + '</tr>')
+                return ('<div style="overflow-x:auto"><table style="width:100%;border-collapse:separate;'
+                        'border-spacing:2px;font-size:13px;color:#2c405a">'
+                        '<thead><tr style="background:#2c405a;color:white">' + header +
+                        '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>')
+            st.markdown("""<style>
+            table th, table td {padding:9px 8px;text-align:left;white-space:nowrap}
+            table th:first-child,table td:first-child {text-align:center;font-weight:700}
+            </style>""", unsafe_allow_html=True)
+            half = (len(priority_groups) + 1) // 2
+            left_priority, right_priority = st.columns(2, gap="medium")
+            with left_priority:
+                st.markdown(_priority_html(priority_groups.iloc[:half]), unsafe_allow_html=True)
+            with right_priority:
+                st.markdown(_priority_html(priority_groups.iloc[half:]), unsafe_allow_html=True)
+            st.caption("Ranking logic: SUM(Bwi × produced oil) / SUM(Bo × produced oil + Bwp × produced water + gas term), using injecting Patterns. Higher VoW ranks first. This is a VoW-only ranking, not an operational execution priority.")
         cpstable = ranking_table(rank_cps, ["Rank", "CPS", "Patterns"])
         cpstable = cpstable.rename(columns={"Supported Display": f"Supported ({period_label})", "Oil Display": f"Oil ({period_label})",
                                              "Water Display": f"Water ({period_label})", "Injection Display": f"Injection ({period_label})",
